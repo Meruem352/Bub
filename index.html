@@ -1,0 +1,455 @@
+ <!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Whip MVP (single file)</title>
+  <style>
+    html,body { height:100%; margin:0; background:#000; color:#fff; font-family:system-ui,Segoe UI,Roboto; }
+    #overlay { position:fixed; left:8px; top:8px; z-index:20; background:rgba(0,0,0,0.35); padding:8px; border-radius:6px; font-size:13px; }
+    #canvas-container { width:100%; height:100%; display:block; }
+    button { margin:4px; }
+    #debug { font-family:monospace; white-space:pre; max-width:220px; }
+    a.small { color:#9cf; font-size:12px; display:inline-block; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <div id="overlay">
+    <div>
+      <button id="btn-calibrate">Calibrate</button>
+      <select id="whip-select">
+        <option value="bull">Bullwhip</option>
+        <option value="stock">Stockwhip</option>
+        <option value="snake">Snakewhip</option>
+      </select>
+      <button id="btn-perm">Request Sensor Perm</button>
+    </div>
+    <div id="debug">loading…</div>
+    <a class="small" id="link-info" href="#" target="_blank">Open on desktop for remote debug</a>
+  </div>
+  <div id="canvas-container"></div>
+
+  <script type="module">
+  // Single-file MVP. Uses CDN modules (Three + Ammo).
+  import * as THREE from 'https://unpkg.com/three@0.153.0/build/three.module.js';
+  import AmmoFactory from 'https://cdn.jsdelivr.net/npm/ammo.js@0.0.10/builds/ammo.wasm.js';
+
+  // --- Shader strings (PS1 dither + fullscreen) ---
+  const PS1_FULL_VS = `attribute vec3 position;
+  varying vec2 vUv;
+  void main(){
+    vUv = (position.xy + 1.0) * 0.5;
+    gl_Position = vec4(position, 1.0);
+  }`;
+  const PS1_DITHER_FS = `precision mediump float;
+  varying vec2 vUv;
+  uniform sampler2D tDiffuse;
+  uniform vec2 resolution;
+  uniform float time;
+  int bayerIndex(vec2 p){
+    int x = int(mod(p.x, 4.0));
+    int y = int(mod(p.y, 4.0));
+    int idx = x + y*4;
+    int m[16];
+    m[0]=0; m[1]=8; m[2]=2; m[3]=10;
+    m[4]=12; m[5]=4; m[6]=14; m[7]=6;
+    m[8]=3; m[9]=11; m[10]=1; m[11]=9;
+    m[12]=15; m[13]=7; m[14]=13; m[15]=5;
+    return m[idx];
+  }
+  vec3 quant15(vec3 c, vec2 p){
+    float scale = 31.0;
+    vec2 pixel = floor(p * resolution);
+    float threshold = float(bayerIndex(pixel)) / 16.0 - 0.5;
+    vec3 q = floor(c * scale + threshold) / scale;
+    return q;
+  }
+  void main(){
+    vec3 color = texture2D(tDiffuse, vUv).rgb;
+    vec2 jitter = (sin(time*30.0 + vUv.yx * 100.0) * 0.002);
+    color = texture2D(tDiffuse, vUv + jitter).rgb;
+    gl_FragColor = vec4(quant15(color, vUv), 1.0);
+  }`;
+
+  // --- Sensor manager (Generic Sensor API + fallback) ---
+  class SensorManager {
+    constructor(){
+      this.quat = { x:0,y:0,z:0,w:1 };
+      this.accel = { x:0,y:0,z:0 };
+      this.lastSnap = null;
+      this._snapCallbacks = [];
+      this._deviceMotionFallbackEnabled = false;
+      this._oSensor = null;
+      this._aSensor = null;
+    }
+    async init(){
+      // Try Generic Sensor API
+      try {
+        if ('AbsoluteOrientationSensor' in window && 'LinearAccelerationSensor' in window){
+          this._oSensor = new AbsoluteOrientationSensor({frequency:120});
+          this._aSensor = new LinearAccelerationSensor({frequency:120});
+          this._oSensor.addEventListener('reading', ()=> {
+            const q = this._oSensor.quaternion;
+            this.quat = { x:q[0], y:q[1], z:q[2], w:q[3] };
+          });
+          this._aSensor.addEventListener('reading', ()=> {
+            this.accel = { x: this._aSensor.x || 0, y: this._aSensor.y || 0, z: this._aSensor.z || 0 };
+            this._detectSnap(this.accel);
+          });
+          await Promise.all([this._oSensor.start(), this._aSensor.start()]);
+          return;
+        }
+      } catch(e){
+        console.warn('Generic Sensor API not available:', e);
+      }
+      // Fallback to DeviceMotion + DeviceOrientation
+      this._deviceMotionFallbackEnabled = true;
+      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function'){
+        try {
+          const resp = await DeviceMotionEvent.requestPermission();
+          if (resp !== 'granted') console.warn('DeviceMotion permission not granted', resp);
+        } catch(e){ console.warn('DeviceMotion permission error', e); }
+      }
+      window.addEventListener('devicemotion', (ev)=>{
+        const a = ev.acceleration || ev.accelerationIncludingGravity || { x:0,y:0,z:0 };
+        this.accel = { x: a.x || 0, y: a.y || 0, z: a.z || 0 };
+        this._detectSnap(this.accel);
+      });
+      window.addEventListener('deviceorientation', (ev)=>{
+        // Convert Euler to quaternion roughly (alpha=z, beta=x, gamma=y)
+        const degToRad = Math.PI/180;
+        const _x = (ev.beta||0) * degToRad;
+        const _y = (ev.alpha||0) * degToRad;
+        const _z = (ev.gamma||0) * degToRad;
+        // approximate conversion
+        const c1 = Math.cos(_y/2), s1 = Math.sin(_y/2);
+        const c2 = Math.cos(_x/2), s2 = Math.sin(_x/2);
+        const c3 = Math.cos(_z/2), s3 = Math.sin(_z/2);
+        const w = c1*c2*c3 - s1*s2*s3;
+        const x = s1*s2*c3 + c1*c2*s3;
+        const y = s1*c2*c3 + c1*s2*s3;
+        const z = c1*s2*c3 - s1*c2*s3;
+        this.quat = { x,y,z,w };
+      });
+    }
+    calibrate(){ this._cal = { ...this.quat }; }
+    getDriver(){ return { quat: this.quat, accel: this.accel }; }
+    _detectSnap(a){
+      const mag = Math.sqrt((a.x||0)*(a.x||0) + (a.y||0)*(a.y||0) + (a.z||0)*(a.z||0));
+      const threshold = 9.0;
+      if (mag > threshold){
+        this.lastSnap = mag;
+        const impulse = { x: (a.x||0) * 0.02, y: (a.y||0) * 0.02, z: (a.z||0) * 0.02 };
+        this._snapCallbacks.forEach(cb => cb(impulse));
+      }
+    }
+    onSnap(cb){ this._snapCallbacks.push(cb); }
+  }
+
+  // --- WebAudio engine (whoosh + crack) ---
+  class AudioEngine {
+    constructor(){ this.ctx = null; this.master = null; }
+    async init(){
+      if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.master = this.ctx.createGain();
+      this.master.connect(this.ctx.destination);
+      this.master.gain.value = 0.9;
+
+      const bufferSize = 2 * this.ctx.sampleRate;
+      const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      for (let i=0;i<bufferSize;i++) data[i] = (Math.random()*2 - 1) * 0.25;
+
+      this.whooshSource = this.ctx.createBufferSource();
+      this.whooshSource.buffer = noiseBuffer;
+      this.whooshSource.loop = true;
+      this.whooshFilter = this.ctx.createBiquadFilter();
+      this.whooshFilter.type = 'lowpass';
+      this.whooshFilter.frequency.value = 400;
+      this.whooshGain = this.ctx.createGain();
+      this.whooshGain.gain.value = 0.001;
+
+      this.whooshSource.connect(this.whooshFilter);
+      this.whooshFilter.connect(this.whooshGain);
+      this.whooshGain.connect(this.master);
+      this.whooshSource.start();
+    }
+    updateWhoosh(tipSpeed){
+      const cutoff = Math.min(6000, 300 + tipSpeed * 400);
+      this.whooshFilter.frequency.linearRampToValueAtTime(cutoff, this.ctx.currentTime + 0.02);
+      this.whooshGain.gain.linearRampToValueAtTime(Math.min(0.5, tipSpeed * 0.02), this.ctx.currentTime + 0.02);
+    }
+    playCrack(strength=1.0){
+      const dur = 0.12 + Math.random()*0.05;
+      const osc = this.ctx.createBufferSource();
+      const buf = this.ctx.createBuffer(1, this.ctx.sampleRate * dur, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i=0;i<data.length;i++){
+        const t = i / data.length;
+        data[i] = (Math.random()*2 - 1) * Math.pow(1 - t, 3) * strength;
+      }
+      osc.buffer = buf;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 1200 + Math.random()*2000;
+      const g = this.ctx.createGain();
+      g.gain.value = 0.9 * strength;
+      osc.connect(hp);
+      hp.connect(g);
+      g.connect(this.master);
+      osc.start();
+    }
+  }
+
+  // --- Whip physics (Ammo.js tapered rigid chain) ---
+  function createWhip({ THREE, Ammo, scene, physicsWorld, length=3.0, segments=16, preset='bull' }){
+    const segmentLength = length / segments;
+    const bodies = [];
+    const meshes = [];
+    const presets = {
+      bull: { massBase:0.12, taperR:0.92, damping:0.06 },
+      stock: { massBase:0.08, taperR:0.88, damping:0.04 },
+      snake: { massBase:0.14, taperR:0.97, damping:0.08 }
+    };
+    const cfg = presets[preset] || presets.bull;
+    let tipMass = 0.02;
+    let crackCallback = null;
+    let crackCount = 0;
+    for (let i=0;i<segments;i++){
+      const r = Math.pow(cfg.taperR, i);
+      const mass = cfg.massBase * r;
+      if (i===segments-1) tipMass = mass;
+      const geom = new THREE.BoxGeometry(segmentLength*0.9, 0.06* (1.0 - i/segments) + 0.02, 0.06);
+      const mat = new THREE.MeshStandardMaterial({ color: 0xffcc88, flatShading: true });
+      const mesh = new THREE.Mesh(geom, mat);
+      scene.add(mesh);
+      meshes.push(mesh);
+
+      const transform = new Ammo.btTransform();
+      transform.setIdentity();
+      transform.setOrigin(new Ammo.btVector3(0, 1.0 - i*segmentLength, 0));
+      const motionState = new Ammo.btDefaultMotionState(transform);
+
+      const halfExtents = new Ammo.btVector3(segmentLength*0.45, 0.03, 0.03);
+      const shape = new Ammo.btBoxShape(halfExtents);
+      const localInertia = new Ammo.btVector3(0,0,0);
+      shape.calculateLocalInertia(mass, localInertia);
+
+      const rbInfo = new Ammo.btRigidBodyConstructionInfo(mass, motionState, shape, localInertia);
+      const body = new Ammo.btRigidBody(rbInfo);
+      body.setDamping(cfg.damping, 0.2);
+      if (i === 0){
+        body.setCollisionFlags(body.getCollisionFlags() | 2);
+        body.setActivationState(4);
+      } else {
+        body.setActivationState(1);
+      }
+      physicsWorld.addRigidBody(body);
+      bodies.push(body);
+    }
+    // constraints
+    for (let i=0;i<segments-1;i++){
+      const a = bodies[i];
+      const b = bodies[i+1];
+      const pivotA = new Ammo.btVector3(-segmentLength*0.5, 0, 0);
+      const pivotB = new Ammo.btVector3(segmentLength*0.5, 0, 0);
+      const p2p = new Ammo.btPoint2PointConstraint(a, b, pivotA, pivotB);
+      physicsWorld.addConstraint(p2p, true);
+    }
+
+    function setRootTransform(driver){
+      const root = bodies[0];
+      const trans = new Ammo.btTransform();
+      trans.setIdentity();
+      const q = driver.quat || { x:0,y:0,z:0,w:1 };
+      trans.setRotation(new Ammo.btQuaternion(q.x,q.y,q.z,q.w));
+      const p = driver.pos || { x:0, y:0.8, z:0 };
+      trans.setOrigin(new Ammo.btVector3(p.x, p.y, p.z));
+      root.setWorldTransform(trans);
+      root.getMotionState().setWorldTransform(trans);
+    }
+    function updateFromPhysics(){
+      for (let i=0;i<bodies.length;i++){
+        const b = bodies[i];
+        const ms = b.getMotionState();
+        if (ms){
+          const tr = new Ammo.btTransform();
+          ms.getWorldTransform(tr);
+          const o = tr.getOrigin();
+          const q = tr.getRotation();
+          meshes[i].position.set(o.x(), o.y(), o.z());
+          meshes[i].quaternion.set(q.x(), q.y(), q.z(), q.w());
+        }
+      }
+      const tipVel = getTipVelocity();
+      if (tipVel > 15.0 && Math.random() > 0.6){
+        crackCount++;
+        crackCallback?.(Math.min(1.0, 0.5 * tipMass * tipVel * tipVel));
+      }
+    }
+    function getTipPosition(){
+      const i = bodies.length - 1;
+      const ms = bodies[i].getMotionState();
+      const tr = new Ammo.btTransform();
+      ms.getWorldTransform(tr);
+      const o = tr.getOrigin();
+      return new THREE.Vector3(o.x(), o.y(), o.z());
+    }
+    function getTipVelocity(){
+      const i = bodies.length - 1;
+      const vel = bodies[i].getLinearVelocity();
+      const v = Math.sqrt(vel.x()*vel.x() + vel.y()*vel.y() + vel.z()*vel.z());
+      return v;
+    }
+    function applySnapImpulse(imp){
+      const k = Math.min(4, bodies.length-1);
+      for (let i=0;i<k;i++){
+        const b = bodies[i];
+        const vec = new Ammo.btVector3(imp.x * (1 - i/k), imp.y * (1 - i/k), imp.z * (1 - i/k));
+        b.applyCentralImpulse(vec);
+      }
+    }
+    function onCrack(cb){ crackCallback = cb; }
+
+    return {
+      setRootTransform,
+      updateFromPhysics,
+      getTipVelocity,
+      getTipPosition,
+      applySnapImpulse,
+      onCrack,
+      crackCount: 0,
+      preset,
+      setPreset(p){ this.preset = p; }
+    };
+  }
+
+  // --- PS1 Postpass helper ---
+  class PS1Post {
+    constructor(renderer, scene, camera, options = {}){
+      this.renderer = renderer; this.scene = scene; this.camera = camera; this.enabled = options.enabled ?? true;
+      const size = renderer.getSize(new THREE.Vector2());
+      this.renderTarget = new THREE.WebGLRenderTarget(size.x, size.y);
+      this.quadScene = new THREE.Scene();
+      this.quadCamera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+      const tex = this.renderTarget.texture;
+      this.material = new THREE.ShaderMaterial({
+        vertexShader: PS1_FULL_VS,
+        fragmentShader: PS1_DITHER_FS,
+        uniforms: { tDiffuse:{ value: tex }, resolution:{ value: new THREE.Vector2(size.x,size.y) }, time:{ value:0 } }
+      });
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), this.material);
+      this.quadScene.add(quad);
+    }
+    render(){
+      if (!this.enabled){ this.renderer.render(this.scene, this.camera); return; }
+      this.renderer.setRenderTarget(this.renderTarget);
+      this.renderer.render(this.scene, this.camera);
+      this.renderer.setRenderTarget(null);
+      this.material.uniforms.time.value = performance.now() / 1000;
+      this.renderer.render(this.quadScene, this.quadCamera);
+    }
+    setSize(w,h){
+      this.renderTarget.setSize(w,h);
+      this.material.uniforms.resolution.value.set(w,h);
+    }
+  }
+
+  // --- Main app bootstrap (Ammo init) ---
+  const Ammo = await AmmoFactory();
+  // scene, renderer, camera
+  const container = document.getElementById('canvas-container');
+  const renderer = new THREE.WebGLRenderer({ antialias:false });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  container.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x101010);
+  const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 100);
+  camera.position.set(0,1.2,3);
+  const light = new THREE.DirectionalLight(0xffffff, 1.0);
+  light.position.set(5,10,7);
+  scene.add(light); scene.add(new THREE.AmbientLight(0x404040,0.8));
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.MeshStandardMaterial({color:0x222244}));
+  ground.rotation.x = -Math.PI/2; ground.position.y = -1.0; scene.add(ground);
+
+  // physics world
+  const collisionConfig = new Ammo.btDefaultCollisionConfiguration();
+  const dispatcher = new Ammo.btCollisionDispatcher(collisionConfig);
+  const broadphase = new Ammo.btDbvtBroadphase();
+  const solver = new Ammo.btSequentialImpulseConstraintSolver();
+  const physicsWorld = new Ammo.btDiscreteDynamicsWorld(dispatcher, broadphase, solver, collisionConfig);
+  physicsWorld.setGravity(new Ammo.btVector3(0, -9.81, 0));
+
+  // audio
+  const audio = new AudioEngine();
+  await audio.init();
+
+  // post
+  const post = new PS1Post(renderer, scene, camera, { enabled: true });
+
+  // whip
+  const whip = createWhip({ THREE, Ammo, scene, physicsWorld, length:3.0, segments:16, preset:'bull' });
+
+  // sensors
+  const sensors = new SensorManager();
+  await sensors.init();
+
+  // debug overlay
+  const debugEl = document.getElementById('debug');
+  function updateDebug(){
+    const tipVel = whip.getTipVelocity();
+    debugEl.textContent = [
+      `TipSpeed: ${tipVel.toFixed(2)} m/s`,
+      `LastSnap: ${sensors.lastSnap ? sensors.lastSnap.toFixed(2) : 'n/a'}`,
+      `Cracks: ${whip.crackCount}`,
+      `Preset: ${whip.preset || 'bull'}`
+    ].join('\n');
+  }
+
+  document.getElementById('btn-calibrate').addEventListener('click', ()=> sensors.calibrate());
+  document.getElementById('whip-select').addEventListener('change', (e)=> whip.setPreset(e.target.value));
+  document.getElementById('btn-perm').addEventListener('click', async ()=>{
+    // try to trigger permission flow for DeviceMotion on iOS
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function'){
+      try { await DeviceMotionEvent.requestPermission(); alert('DeviceMotion permission requested'); } catch(e){ alert('permission failed'); }
+    } else {
+      alert('Permission flow not required or not supported (desktop/browser may differ)');
+    }
+  });
+
+  // wire sensors -> whip
+  sensors.onSnap((imp)=> whip.applySnapImpulse(imp));
+  whip.onCrack = function(energy){ audio.playCrack(Math.min(1.0, energy)); navigator.vibrate?.(Math.min(60, 20 + Math.round(energy*100))); };
+
+  // animation loop
+  let last = performance.now();
+  function animate(now){
+    const dt = Math.min(0.032, (now - last) / 1000.0);
+    last = now;
+    // driver
+    const driver = sensors.getDriver();
+    const driverWorld = { pos: { x:0, y:0.8, z:0 }, quat: driver.quat };
+    whip.setRootTransform(driverWorld);
+    physicsWorld.stepSimulation(dt, 4, 1/240);
+    whip.updateFromPhysics();
+    const tipV = whip.getTipVelocity();
+    audio.updateWhoosh(tipV);
+    post.render();
+    updateDebug();
+    requestAnimationFrame(animate);
+  }
+  requestAnimationFrame(animate);
+
+  window.addEventListener('resize', ()=>{
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    post.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // helper link text
+  document.getElementById('link-info').href = 'https://github.com/Meruem352/Bub';
+  </script>
+</body>
+</html>
